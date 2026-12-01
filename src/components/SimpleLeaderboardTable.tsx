@@ -275,11 +275,12 @@ export const SimpleLeaderboardTable: React.FC<SimpleLeaderboardTableProps> = mem
   );
 
   const targetProgressRatio = Math.max(0, Math.min(1, allAreaGrandTotal / RETENCION_TARGET_AMOUNT));
-  const targetProgressPercent = Math.min(
-    100,
-    Math.max(0, Math.round((allAreaGrandTotal / RETENCION_TARGET_AMOUNT) * 1000) / 10)
+  const targetProgressPercent = Math.max(
+    0,
+    Math.round((allAreaGrandTotal / RETENCION_TARGET_AMOUNT) * 1000) / 10
   );
   const targetRemaining = Math.max(0, RETENCION_TARGET_AMOUNT - allAreaGrandTotal);
+  const targetSurplus = Math.max(0, allAreaGrandTotal - RETENCION_TARGET_AMOUNT);
   const isTargetReached = allAreaGrandTotal >= RETENCION_TARGET_AMOUNT;
 
   // Slice displayed agents for current page within Top 10
@@ -425,11 +426,15 @@ export const SimpleLeaderboardTable: React.FC<SimpleLeaderboardTableProps> = mem
                 </span>
 
                 <span className="flex items-center gap-2 font-mono tabular-nums whitespace-nowrap">
-                  {!isTargetReached && (
+                  {!isTargetReached ? (
                     <span className="hidden xl:inline text-xs text-slate-400 font-semibold">
                       Faltan {formatCurrency(targetRemaining)}
                     </span>
-                  )}
+                  ) : targetSurplus > 0 ? (
+                    <span className="hidden xl:inline text-xs text-emerald-300/90 font-semibold">
+                      +{formatCurrency(targetSurplus)}
+                    </span>
+                  ) : null}
                   <span
                     className={`font-black text-sm sm:text-base xl:text-lg ${
                       isTargetReached ? 'text-emerald-300' : 'text-amber-300'
@@ -448,7 +453,7 @@ export const SimpleLeaderboardTable: React.FC<SimpleLeaderboardTableProps> = mem
                 aria-label="Progreso del Target de Retención"
                 aria-valuenow={Math.round(targetProgressPercent)}
                 aria-valuemin={0}
-                aria-valuemax={100}
+                aria-valuemax={Math.max(100, Math.round(targetProgressPercent))}
               >
                 <div
                   className={`h-full w-full origin-left transition-transform duration-700 ease-out rounded-full ${

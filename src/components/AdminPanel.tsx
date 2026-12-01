@@ -16,7 +16,8 @@ import {
   RotateCcw,
   LogIn,
   LogOut,
-  Lock
+  Lock,
+  Volume2
 } from 'lucide-react';
 import { Agent, DepositMethod } from '../types';
 import { formatCurrency, getConversionSalesCount, CONVERSION_SALE_AMOUNT } from '../utils/formatters';
@@ -37,6 +38,9 @@ interface AdminPanelProps {
   onResetDaily: () => void;
   onResetTotal: () => void;
   onSimulateDeposit: () => void;
+  onTriggerMotivationVoice: () => void;
+  isSendingVoice?: boolean;
+  voiceStatus?: { type: 'success' | 'error'; text: string } | null;
   onBackToBoard: () => void;
 }
 
@@ -64,6 +68,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onResetDaily,
   onResetTotal,
   onSimulateDeposit,
+  onTriggerMotivationVoice,
+  isSendingVoice = false,
+  voiceStatus = null,
   onBackToBoard,
 }) => {
   const { authReady, isAdmin, adminUsername, authError, isSigningIn, loginWithCredentials, logout } = useFirebase();
@@ -581,41 +588,86 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </form>
         </div>
 
-        {/* Reset Actions Card (4 cols) */}
-        <div className="lg:col-span-4 bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-3">
-          <div>
-            <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-              Controles de Saldo
-            </h3>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Reinicio seguro de depósitos con confirmación in-app
-            </p>
-          </div>
-
-          <div className="pt-2 space-y-2.5">
-            {currentArea !== 'Conversión' && (
-              <button
-                type="button"
-                onClick={onResetDaily}
-                className="w-full py-2.5 px-3 bg-slate-950 hover:bg-amber-500/10 text-slate-300 hover:text-amber-300 text-xs font-semibold rounded-xl border border-slate-800 hover:border-amber-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
-                <span>Reiniciar Depósitos Diarios a $0</span>
-              </button>
-            )}
+        {/* Right Column Controls (4 cols): Voice Motivation + Reset Actions */}
+        <div className="lg:col-span-4 space-y-4">
+          {/* Female Motivation Voice Broadcast Card */}
+          <div className="bg-slate-900 border border-fuchsia-500/40 rounded-2xl p-5 shadow-xl space-y-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-fuchsia-500/15 border border-fuchsia-400/40 flex items-center justify-center text-fuchsia-300 shrink-0">
+                <Volume2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                  Voz Motivacional
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Suena en vivo en Retención y Conversión
+                </p>
+              </div>
+            </div>
 
             <button
               type="button"
-              onClick={onResetTotal}
-              className="w-full py-2.5 px-3 bg-slate-950 hover:bg-rose-500/10 text-slate-400 hover:text-rose-300 text-xs font-semibold rounded-xl border border-slate-800 hover:border-rose-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              onClick={onTriggerMotivationVoice}
+              disabled={isSendingVoice}
+              className="w-full py-3 px-4 bg-gradient-to-r from-fuchsia-600 to-pink-600 hover:from-fuchsia-500 hover:to-pink-500 disabled:opacity-60 text-white font-extrabold text-sm rounded-xl transition-all shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+              title="Reproducir voz femenina en las pantallas de Retención y Conversión"
             >
-              <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+              <Volume2 className="w-4 h-4 shrink-0" />
               <span>
-                {currentArea === 'Conversión'
-                  ? 'Reiniciar Total Ventas y Montos a $0'
-                  : 'Reiniciar Depósitos Totales a $0'}
+                {isSendingVoice ? 'Enviando voz...' : '¡A meter pasta, chicos!'}
               </span>
             </button>
+
+            {voiceStatus && (
+              <div
+                className={`p-2.5 rounded-xl text-xs font-semibold text-center border ${
+                  voiceStatus.type === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                }`}
+              >
+                {voiceStatus.text}
+              </div>
+            )}
+          </div>
+
+          {/* Reset Actions Card */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Controles de Saldo
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Reinicio seguro de depósitos con confirmación in-app
+              </p>
+            </div>
+
+            <div className="pt-2 space-y-2.5">
+              {currentArea !== 'Conversión' && (
+                <button
+                  type="button"
+                  onClick={onResetDaily}
+                  className="w-full py-2.5 px-3 bg-slate-950 hover:bg-amber-500/10 text-slate-300 hover:text-amber-300 text-xs font-semibold rounded-xl border border-slate-800 hover:border-amber-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Reiniciar Depósitos Diarios a $0</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onResetTotal}
+                className="w-full py-2.5 px-3 bg-slate-950 hover:bg-rose-500/10 text-slate-400 hover:text-rose-300 text-xs font-semibold rounded-xl border border-slate-800 hover:border-rose-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                <span>
+                  {currentArea === 'Conversión'
+                    ? 'Reiniciar Total Ventas y Montos a $0'
+                    : 'Reiniciar Depósitos Totales a $0'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

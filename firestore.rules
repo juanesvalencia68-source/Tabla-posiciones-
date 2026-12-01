@@ -75,7 +75,7 @@ service cloud.firestore {
           'id', 'type', 'branch', 'agentId', 'agentName', 'amount', 'overtake', 'previousLeaderName', 'view', 'eventSeq', 'isPublic', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.type is string && data.type.size() <= 20 && data.type in ['deposit', 'reset_daily', 'reset_total', 'agents_updated']
+        && data.type is string && data.type.size() <= 20 && data.type in ['deposit', 'reset_daily', 'reset_total', 'agents_updated', 'voice_announce']
         && data.branch is string && data.branch.size() <= 20 && data.branch in ['Retención', 'Conversión', 'Todas']
         && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 64 && data.agentId.matches('^[a-zA-Z0-9_\\-]+$')))
         && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 80
@@ -98,7 +98,7 @@ service cloud.firestore {
           'id', 'branch', 'lastResetDate', 'isPublic', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.branch is string && data.branch.size() <= 20 && data.branch in ['Retención', 'Conversión']
+        && data.branch is string && data.branch.size() <= 20 && data.branch in ['Retención', 'Conversión', 'Todas']
         && data.lastResetDate is string && data.lastResetDate.size() == 10 && data.lastResetDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.isPublic is bool && data.isPublic == true
         && data.createdAt is timestamp

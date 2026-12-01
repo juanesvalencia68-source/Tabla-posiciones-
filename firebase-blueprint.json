@@ -158,7 +158,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["deposit", "reset_daily", "reset_total", "agents_updated"],
+          "enum": ["deposit", "reset_daily", "reset_total", "agents_updated", "voice_announce"],
           "maxLength": 20
         },
         "branch": {
@@ -239,7 +239,7 @@
         },
         "branch": {
           "type": "string",
-          "enum": ["Retención", "Conversión"],
+          "enum": ["Retención", "Conversión", "Todas"],
           "maxLength": 20
         },
         "lastResetDate": {
@@ -291,11 +291,11 @@
     },
     "/board_events/{eventId}": {
       "schema": { "$ref": "#/entities/BoardEvent" },
-      "description": "Evento público más reciente (/board_events/latest_{area}) para notificaciones en Smart TVs."
+      "description": "Evento público más reciente (/board_events/latest_{area} y /board_events/latest_announcement) para notificaciones y anuncios de voz en Smart TVs."
     },
     "/board_settings/{settingId}": {
       "schema": { "$ref": "#/entities/BoardSetting" },
-      "description": "Estado diario por área (/board_settings/retencion_daily) para reiniciar depósitos diarios cada día."
+      "description": "Estado diario y mensual (/board_settings/retencion_daily y /board_settings/monthly_reset) para reiniciar depósitos automáticamente cada día y al iniciar cada mes."
     },
     "/test/connection": {
       "schema": { "$ref": "#/entities/ConnectionCheck" },

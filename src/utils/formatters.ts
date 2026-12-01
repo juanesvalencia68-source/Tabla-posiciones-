@@ -19,6 +19,12 @@ export function getLocalDateKey(date: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+export function getLocalMonthKey(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}-01`;
+}
+
 const numberFormatter = new Intl.NumberFormat('es-CO', {
   maximumFractionDigits: 0,
 });

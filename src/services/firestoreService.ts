@@ -18,7 +18,7 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Agent, DepositMethod, RankingView, Top1OvertakeEvent } from '../types';
 import { INITIAL_AGENTS, saveAgents } from '../utils/storage';
-import { getConversionSalesCount, getLocalDateKey } from '../utils/formatters';
+import { getConversionSalesCount, getLocalDateKey, getLocalMonthKey } from '../utils/formatters';
 
 // Volumetric boundaries synchronized verbatim with firebase-blueprint.json
 const MAX_ID_LEN = 64;
@@ -66,7 +66,7 @@ function safeNum(val: unknown, fallback = 0): number {
 
 export interface LiveBoardEventPayload {
   id: string;
-  type: 'deposit' | 'reset_daily' | 'reset_total' | 'agents_updated';
+  type: 'deposit' | 'reset_daily' | 'reset_total' | 'agents_updated' | 'voice_announce';
   branch: 'Retención' | 'Conversión' | 'Todas';
   agentId?: string;
   agentName: string;
@@ -183,6 +183,104 @@ export function subscribeLatestBoardEvent(
 }
 
 /**
+ * Subscribe to global voice announcements (/board_events/latest_announcement)
+ * so BOTH Retención and Conversión screens hear admin voice callouts in real time.
+ * Ignores the initial snapshot so reloading a TV never replays past announcements.
+ */
+export function subscribeVoiceAnnouncements(
+  onEvent: (event: LiveBoardEventPayload) => void
+): () => void {
+  const eventRef = doc(db, 'board_events', 'latest_announcement');
+  let initialized = false;
+  let lastSeenSeq = 0;
+
+  return onSnapshot(
+    eventRef,
+    (snap) => {
+      if (!snap.exists()) {
+        initialized = true;
+        return;
+      }
+
+      const d = snap.data();
+      const seq = safeNum(d.eventSeq, 0);
+
+      if (!initialized) {
+        initialized = true;
+        lastSeenSeq = seq;
+        return;
+      }
+
+      if (seq > lastSeenSeq && d.type === 'voice_announce') {
+        lastSeenSeq = seq;
+        onEvent({
+          id: snap.id,
+          type: 'voice_announce',
+          branch: 'Todas',
+          agentName: String(d.agentName || '¡A meter pasta, chicos!'),
+          amount: 0,
+          overtake: false,
+          eventSeq: seq,
+        });
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, 'board_events/latest_announcement');
+    }
+  );
+}
+
+/**
+ * Broadcasts a female voice announcement simultaneously to BOTH Retención and Conversión screens.
+ */
+export async function broadcastVoiceAnnouncementFirestore(
+  message = '¡A meter pasta, chicos!',
+  customEventSeq?: number
+): Promise<number> {
+  const eventDocId = 'latest_announcement';
+  const eventRef = doc(db, 'board_events', eventDocId);
+  const seq = typeof customEventSeq === 'number' && Number.isFinite(customEventSeq) ? customEventSeq : Date.now();
+  const safeMessage = sanitizeString(message, MAX_NAME_LEN, '¡A meter pasta, chicos!');
+
+  try {
+    const snap = await getDoc(eventRef);
+    if (!snap.exists()) {
+      await setDoc(eventRef, {
+        id: eventDocId,
+        type: 'voice_announce',
+        branch: 'Todas',
+        agentName: safeMessage,
+        amount: 0,
+        overtake: false,
+        eventSeq: seq,
+        isPublic: true,
+        createdByUid: 'admin',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(eventRef, {
+        type: 'voice_announce',
+        branch: 'Todas',
+        agentId: deleteField(),
+        agentName: safeMessage,
+        amount: 0,
+        overtake: false,
+        previousLeaderName: deleteField(),
+        view: deleteField(),
+        eventSeq: seq,
+        isPublic: true,
+        createdByUid: 'admin',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return seq;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'board_events/latest_announcement');
+  }
+}
+
+/**
  * Seeds Firestore /agents collection once if currently empty.
  * Preserves any non-zero local agent balances if migrating from pre-Firestore state.
  */
@@ -293,6 +391,118 @@ async function writeLatestBoardEventToBatch(
 }
 
 /**
+ * Automatically resets the ENTIRE leaderboard (both Retención and Conversión:
+ * dailyTotal, grandTotal, counts, and lastDepositAt) to 0 at the start of every new month.
+ */
+export async function ensureMonthlyResetFirestore(allAgents: Agent[]): Promise<boolean> {
+  if (allAgents.length === 0) return false;
+
+  const monthKey = getLocalMonthKey();
+  const currentMonthPrefix = monthKey.slice(0, 7);
+  const todayKey = getLocalDateKey();
+  const monthlyRef = doc(db, 'board_settings', 'monthly_reset');
+  const dailyRef = doc(db, 'board_settings', 'retencion_daily');
+
+  try {
+    const monthlySnap = await getDocFromServer(monthlyRef);
+    if (monthlySnap.exists() && monthlySnap.data().lastResetDate === monthKey) {
+      return false;
+    }
+
+    const dailySnap = await getDocFromServer(dailyRef);
+    const dailyLastDate = dailySnap.exists() ? String(dailySnap.data().lastResetDate || '') : '';
+    const dailyIsFromPreviousMonth =
+      dailyLastDate.length >= 7 && dailyLastDate.slice(0, 7) < currentMonthPrefix;
+
+    const batch = writeBatch(db);
+    let didResetAnyAgent = false;
+
+    const shouldResetAgent = (ag: Agent): boolean => {
+      const hasAnyData =
+        ag.dailyTotal !== 0 ||
+        ag.grandTotal !== 0 ||
+        ag.dailyDepositCount !== 0 ||
+        ag.totalDepositCount !== 0 ||
+        Boolean(ag.lastDepositAt);
+      if (!hasAnyData) return false;
+
+      if (monthlySnap.exists()) {
+        // Monthly tracking was already active for a previous month: reset everyone cleanly to 0
+        return true;
+      }
+
+      const depositedThisMonth = Boolean(
+        ag.lastDepositAt && getLocalMonthKey(new Date(ag.lastDepositAt)) === monthKey
+      );
+
+      if (dailyIsFromPreviousMonth) {
+        // First time creating monthly_reset, and retencion_daily proves we entered a brand-new month
+        return !depositedThisMonth;
+      }
+
+      // First-time initialization mid-month: preserve current month balances, only clear stale prior-month entries
+      return Boolean(ag.lastDepositAt && !depositedThisMonth);
+    };
+
+    for (const ag of allAgents) {
+      if (shouldResetAgent(ag)) {
+        didResetAnyAgent = true;
+        batch.update(doc(db, 'agents', ag.id), {
+          dailyTotal: 0,
+          grandTotal: 0,
+          dailyDepositCount: 0,
+          totalDepositCount: 0,
+          lastDepositAt: deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    if (monthlySnap.exists()) {
+      batch.update(monthlyRef, {
+        lastResetDate: monthKey,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(monthlyRef, {
+        id: 'monthly_reset',
+        branch: 'Todas',
+        lastResetDate: monthKey,
+        isPublic: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Keep Retención daily reset marker synchronized when a new month triggers a full reset
+    if (monthlySnap.exists() || dailyIsFromPreviousMonth) {
+      if (dailySnap.exists()) {
+        if (dailyLastDate !== todayKey) {
+          batch.update(dailyRef, {
+            lastResetDate: todayKey,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        batch.set(dailyRef, {
+          id: 'retencion_daily',
+          branch: 'Retención',
+          lastResetDate: todayKey,
+          isPublic: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+    return didResetAnyAgent || monthlySnap.exists() || dailyIsFromPreviousMonth;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'board_settings/monthly_reset');
+  }
+}
+
+/**
  * Automatically resets Retención daily totals (dailyTotal & dailyDepositCount) to 0
  * once per calendar day when a new day / shift begins, preserving grandTotal.
  */
@@ -377,22 +587,40 @@ export async function submitDepositFirestore(params: {
   const isConversion = branch === 'Conversión';
   const branchBefore = params.allAgents.filter((a) => sanitizeBranch(a.branch) === branch);
 
-  // Check if Retención is rolling over into a new calendar day
+  // Check if we are rolling over into a new calendar month (all areas reset to 0) or new day (Retención daily)
   const todayKey = getLocalDateKey();
+  const monthKey = getLocalMonthKey();
+  const currentMonthPrefix = monthKey.slice(0, 7);
+
+  let monthlySettingExists = true;
+  let needsMonthlyRollover = false;
   let retencionSettingExists = true;
   let needsRetencionRollover = false;
 
-  if (!isConversion) {
-    const settingRef = doc(db, 'board_settings', 'retencion_daily');
-    try {
-      const settingSnap = await getDocFromServer(settingRef);
-      retencionSettingExists = settingSnap.exists();
-      if (!settingSnap.exists() || settingSnap.data().lastResetDate !== todayKey) {
-        needsRetencionRollover = true;
-      }
-    } catch {
-      // Fallback: let deposit proceed if server check temporarily fails
+  try {
+    const [monthlySnap, dailySnap] = await Promise.all([
+      getDocFromServer(doc(db, 'board_settings', 'monthly_reset')),
+      getDocFromServer(doc(db, 'board_settings', 'retencion_daily')),
+    ]);
+
+    monthlySettingExists = monthlySnap.exists();
+    retencionSettingExists = dailySnap.exists();
+
+    const dailyLastDate = dailySnap.exists() ? String(dailySnap.data().lastResetDate || '') : '';
+    const dailyIsFromPrevMonth =
+      dailyLastDate.length >= 7 && dailyLastDate.slice(0, 7) < currentMonthPrefix;
+
+    if (monthlySnap.exists() && monthlySnap.data().lastResetDate !== monthKey) {
+      needsMonthlyRollover = true;
+    } else if (!monthlySnap.exists() && dailyIsFromPrevMonth) {
+      needsMonthlyRollover = true;
     }
+
+    if (!isConversion && (!dailySnap.exists() || dailyLastDate !== todayKey)) {
+      needsRetencionRollover = true;
+    }
+  } catch {
+    // Fallback: let deposit proceed if server check temporarily fails
   }
 
   const sortBranchAgents = (list: Agent[]) =>
@@ -408,28 +636,45 @@ export async function submitDepositFirestore(params: {
       return b.dailyTotal - a.dailyTotal;
     });
 
-  const previousLeader = sortBranchAgents(branchBefore)[0];
+  const effectiveBranchBefore = needsMonthlyRollover
+    ? branchBefore.map((a) => ({
+        ...a,
+        dailyTotal: 0,
+        grandTotal: 0,
+        dailyDepositCount: 0,
+        totalDepositCount: 0,
+      }))
+    : branchBefore;
+
+  const previousLeader = sortBranchAgents(effectiveBranchBefore)[0];
 
   const targetDepositedToday = Boolean(
     targetAgent.lastDepositAt && getLocalDateKey(new Date(targetAgent.lastDepositAt)) === todayKey
   );
+  const targetDepositedThisMonth = Boolean(
+    targetAgent.lastDepositAt && getLocalMonthKey(new Date(targetAgent.lastDepositAt)) === monthKey
+  );
+  const resetTargetMonth = needsMonthlyRollover && (monthlySettingExists || !targetDepositedThisMonth);
   const resetTargetDaily =
-    !isConversion && needsRetencionRollover && (retencionSettingExists || !targetDepositedToday);
+    resetTargetMonth ||
+    (!isConversion && needsRetencionRollover && (retencionSettingExists || !targetDepositedToday));
 
   const baseDailyTotal = resetTargetDaily ? 0 : targetAgent.dailyTotal;
   const baseDailyCount = resetTargetDaily ? 0 : targetAgent.dailyDepositCount;
+  const baseGrandTotal = resetTargetMonth ? 0 : targetAgent.grandTotal;
+  const baseTotalCount = resetTargetMonth ? 0 : targetAgent.totalDepositCount;
 
   const nowIso = new Date().toISOString().slice(0, MAX_LAST_DEPOSIT_LEN);
   const updatedAgent: Agent = {
     ...targetAgent,
     dailyTotal: baseDailyTotal + numAmount,
-    grandTotal: targetAgent.grandTotal + numAmount,
+    grandTotal: baseGrandTotal + numAmount,
     dailyDepositCount: baseDailyCount + 1,
-    totalDepositCount: targetAgent.totalDepositCount + 1,
+    totalDepositCount: baseTotalCount + 1,
     lastDepositAt: nowIso,
   };
 
-  const branchAfter = branchBefore.map((a) => (a.id === updatedAgent.id ? updatedAgent : a));
+  const branchAfter = effectiveBranchBefore.map((a) => (a.id === updatedAgent.id ? updatedAgent : a));
   const newLeader = sortBranchAgents(branchAfter)[0];
 
   let overtakeEvent: Top1OvertakeEvent | null = null;
@@ -443,12 +688,12 @@ export async function submitDepositFirestore(params: {
     numAmount > 0 &&
     newLeader &&
     newLeader.id === updatedAgent.id &&
-    (!previousLeader || previousLeader.id !== updatedAgent.id) &&
+    (!previousLeader || previousLeader.id !== updatedAgent.id || needsMonthlyRollover) &&
     hasImprovedLead
   ) {
     overtakeEvent = {
       agent: updatedAgent,
-      previousLeaderName: previousLeader?.name,
+      previousLeaderName: needsMonthlyRollover ? undefined : previousLeader?.name,
       newAmount: updatedAgent.grandTotal,
       view: 'total',
       timestamp: Date.now(),
@@ -465,30 +710,56 @@ export async function submitDepositFirestore(params: {
   try {
     const batch = writeBatch(db);
 
-    if (!isConversion && needsRetencionRollover) {
-      for (const ag of branchBefore) {
+    if (needsMonthlyRollover) {
+      for (const ag of params.allAgents) {
         if (ag.id === targetAgent.id) continue;
-        const agDepositedToday = Boolean(
-          ag.lastDepositAt && getLocalDateKey(new Date(ag.lastDepositAt)) === todayKey
+        const agDepositedThisMonth = Boolean(
+          ag.lastDepositAt && getLocalMonthKey(new Date(ag.lastDepositAt)) === monthKey
         );
-        const shouldResetOther = retencionSettingExists || !agDepositedToday;
-        if (shouldResetOther && (ag.dailyTotal !== 0 || ag.dailyDepositCount !== 0)) {
+        const shouldResetOtherMonth = monthlySettingExists || !agDepositedThisMonth;
+        const hasAnyData =
+          ag.dailyTotal !== 0 ||
+          ag.grandTotal !== 0 ||
+          ag.dailyDepositCount !== 0 ||
+          ag.totalDepositCount !== 0 ||
+          Boolean(ag.lastDepositAt);
+        if (shouldResetOtherMonth && hasAnyData) {
           batch.update(doc(db, 'agents', ag.id), {
             dailyTotal: 0,
+            grandTotal: 0,
             dailyDepositCount: 0,
+            totalDepositCount: 0,
+            lastDepositAt: deleteField(),
             updatedAt: serverTimestamp(),
           });
         }
       }
 
-      const settingRef = doc(db, 'board_settings', 'retencion_daily');
+      const monthlyRef = doc(db, 'board_settings', 'monthly_reset');
+      if (monthlySettingExists) {
+        batch.update(monthlyRef, {
+          lastResetDate: monthKey,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(monthlyRef, {
+          id: 'monthly_reset',
+          branch: 'Todas',
+          lastResetDate: monthKey,
+          isPublic: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const dailyRef = doc(db, 'board_settings', 'retencion_daily');
       if (retencionSettingExists) {
-        batch.update(settingRef, {
+        batch.update(dailyRef, {
           lastResetDate: todayKey,
           updatedAt: serverTimestamp(),
         });
       } else {
-        batch.set(settingRef, {
+        batch.set(dailyRef, {
           id: 'retencion_daily',
           branch: 'Retención',
           lastResetDate: todayKey,
@@ -496,6 +767,51 @@ export async function submitDepositFirestore(params: {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+      }
+    } else {
+      if (!monthlySettingExists) {
+        batch.set(doc(db, 'board_settings', 'monthly_reset'), {
+          id: 'monthly_reset',
+          branch: 'Todas',
+          lastResetDate: monthKey,
+          isPublic: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!isConversion && needsRetencionRollover) {
+        for (const ag of branchBefore) {
+          if (ag.id === targetAgent.id) continue;
+          const agDepositedToday = Boolean(
+            ag.lastDepositAt && getLocalDateKey(new Date(ag.lastDepositAt)) === todayKey
+          );
+          const shouldResetOther = retencionSettingExists || !agDepositedToday;
+          if (shouldResetOther && (ag.dailyTotal !== 0 || ag.dailyDepositCount !== 0)) {
+            batch.update(doc(db, 'agents', ag.id), {
+              dailyTotal: 0,
+              dailyDepositCount: 0,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        const settingRef = doc(db, 'board_settings', 'retencion_daily');
+        if (retencionSettingExists) {
+          batch.update(settingRef, {
+            lastResetDate: todayKey,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(settingRef, {
+            id: 'retencion_daily',
+            branch: 'Retención',
+            lastResetDate: todayKey,
+            isPublic: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     }
 

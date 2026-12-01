@@ -4,12 +4,14 @@
  */
 
 import React, { useState, useEffect, useMemo, useCallback, useRef, lazy, Suspense } from 'react';
-import { Crown, Volume2, VolumeX, Settings, Trophy, Maximize, Minimize, Tv, Copy, Check, X } from 'lucide-react';
+import { Crown, Volume2, VolumeX, Settings, Trophy, Maximize, Minimize, Tv, Copy, Check, X, Sun } from 'lucide-react';
 import { Agent, DepositMethod, RankingView, Top1OvertakeEvent } from './types';
 import { useFirebase } from './contexts/FirebaseContext';
 import {
   subscribeAgentsFromFirestore,
   subscribeLatestBoardEvent,
+  subscribeVoiceAnnouncements,
+  broadcastVoiceAnnouncementFirestore,
   ensureSeededInFirestore,
   submitDepositFirestore,
   createAgentFirestore,
@@ -17,11 +19,14 @@ import {
   deleteAgentFirestore,
   resetDailyFirestore,
   resetTotalFirestore,
+  ensureMonthlyResetFirestore,
   ensureRetencionDailyResetFirestore,
 } from './services/firestoreService';
 import { soundEngine } from './utils/soundEffects';
+import { tvKeepAwake } from './utils/tvKeepAwake';
 import { SimpleLeaderboardTable } from './components/SimpleLeaderboardTable';
 import { DepositNotification, NotificationData } from './components/DepositNotification';
+import { VoiceAnnouncementBanner, VoiceAnnouncementData } from './components/VoiceAnnouncementBanner';
 import type { ResetType } from './components/ResetConfirmModal';
 import {
   getConversionSalesCount,
@@ -64,12 +69,18 @@ export default function App() {
   const [sortBy, setSortBy] = useState<RankingView>('total');
   const [currentView, setCurrentView] = useState<'leaderboard' | 'admin'>('leaderboard');
   const [activeNotification, setActiveNotification] = useState<NotificationData | null>(null);
+  const [activeVoiceAnnouncement, setActiveVoiceAnnouncement] = useState<VoiceAnnouncementData | null>(null);
+  const [isSendingVoice, setIsSendingVoice] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const lastPlayedVoiceSeqRef = useRef<number>(0);
   const [celebrationEvent, setCelebrationEvent] = useState<Top1OvertakeEvent | null>(null);
   const [showTargetCelebration, setShowTargetCelebration] = useState(false);
   const prevRetencionTotalRef = useRef<number | null>(null);
   const [confirmResetType, setConfirmResetType] = useState<ResetType>(null);
   const [isMuted, setIsMuted] = useState(soundEngine.getIsMuted());
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [keepScreenAwake, setKeepScreenAwake] = useState(true);
+  const [pixelShift, setPixelShift] = useState(false);
   const [isConnected, setIsConnected] = useState(true);
   const [showTvModal, setShowTvModal] = useState(false);
   const [tvModalArea, setTvModalArea] = useState<'Retención' | 'Conversión'>(currentArea);
@@ -83,6 +94,22 @@ export default function App() {
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
+
+  // Keep Smart TV awake (Screen Wake Lock API + looping muted H.264 video + 60s anti-static pixel shift)
+  useEffect(() => {
+    if (!keepScreenAwake) {
+      tvKeepAwake.disable();
+      return;
+    }
+    tvKeepAwake.enable();
+    const shiftTimer = setInterval(() => {
+      setPixelShift((prev) => !prev);
+    }, 60000);
+    return () => {
+      clearInterval(shiftTimer);
+      tvKeepAwake.disable();
+    };
+  }, [keepScreenAwake]);
 
   // Sync area with browser back/forward navigation
   useEffect(() => {
@@ -158,16 +185,24 @@ export default function App() {
     };
   }, []);
 
-  // Automatically reset Retención daily deposits to $0 at the start of each new day
+  // Automatically reset the entire leaderboard (Retención & Conversión) to $0 on each new month,
+  // and reset Retención daily deposits to $0 at the start of each new day
   useEffect(() => {
     if (!agentsSyncedFromFirestore) return;
     if (lastDailyResetCheckRef.current === todayKey) return;
     lastDailyResetCheckRef.current = todayKey;
 
-    void ensureRetencionDailyResetFirestore(agentsRef.current).catch((err) => {
-      console.error('Error checking daily reset for Retención:', err);
-      lastDailyResetCheckRef.current = '';
-    });
+    void (async () => {
+      try {
+        const didMonthlyReset = await ensureMonthlyResetFirestore(agentsRef.current);
+        if (!didMonthlyReset) {
+          await ensureRetencionDailyResetFirestore(agentsRef.current);
+        }
+      } catch (err) {
+        console.error('Error checking automatic daily/monthly reset:', err);
+        lastDailyResetCheckRef.current = '';
+      }
+    })();
   }, [agentsSyncedFromFirestore, todayKey]);
 
   // 1b. Area-Isolated Real-Time Board Events (Retención and Conversión never mix)
@@ -225,6 +260,28 @@ export default function App() {
       unsubscribeEvents();
     };
   }, [currentArea]);
+
+  // 1c. Global Female Voice Announcements (heard on BOTH Retención and Conversión screens simultaneously)
+  useEffect(() => {
+    const unsubscribeVoice = subscribeVoiceAnnouncements((evt) => {
+      if (evt.eventSeq <= lastPlayedVoiceSeqRef.current) {
+        return;
+      }
+      lastPlayedVoiceSeqRef.current = evt.eventSeq;
+
+      setActiveVoiceAnnouncement({
+        id: String(evt.eventSeq),
+        message: evt.agentName || '¡A meter pasta, chicos!',
+        timestamp: Date.now(),
+      });
+
+      void soundEngine.playMotivationVoice();
+    });
+
+    return () => {
+      unsubscribeVoice();
+    };
+  }, []);
 
   // 2. Auto-seed Firestore on first verified Admin login if collection is empty
   useEffect(() => {
@@ -355,11 +412,49 @@ export default function App() {
   };
 
   const handleDismissNotification = useCallback(() => setActiveNotification(null), []);
+  const handleDismissVoiceAnnouncement = useCallback(() => setActiveVoiceAnnouncement(null), []);
   const handleCloseCelebration = useCallback(() => setCelebrationEvent(null), []);
   const handleCloseTargetCelebration = useCallback(() => setShowTargetCelebration(false), []);
   const handleReplayTargetCelebration = useCallback(() => {
     soundEngine.playTargetReachedCelebration();
     setShowTargetCelebration(true);
+  }, []);
+  const handleTriggerMotivationVoice = useCallback(async () => {
+    const message = '¡A meter pasta, chicos!';
+    const seq = Math.max(Date.now(), lastPlayedVoiceSeqRef.current + 1);
+    lastPlayedVoiceSeqRef.current = seq;
+    setIsSendingVoice(true);
+    setVoiceStatus(null);
+    try {
+      // Broadcast to both Retención & Conversión screens in Firestore and play immediately on click
+      const [, playback] = await Promise.all([
+        broadcastVoiceAnnouncementFirestore(message, seq),
+        soundEngine.playMotivationVoice(),
+      ]);
+      setActiveVoiceAnnouncement({
+        id: String(seq),
+        message,
+        timestamp: Date.now(),
+      });
+
+      if (!playback.ok) {
+        setVoiceStatus({
+          type: 'error',
+          text: playback.error || 'No se pudo reproducir el audio de voz.',
+        });
+      } else {
+        setVoiceStatus({
+          type: 'success',
+          text: 'Voz enviada a Retención y Conversión',
+        });
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error al enviar el anuncio de voz.';
+      console.error('Error triggering motivation voice:', err);
+      setVoiceStatus({ type: 'error', text: msg });
+    } finally {
+      setIsSendingVoice(false);
+    }
   }, []);
   const handleToggleSort = useCallback((view: RankingView) => setSortBy(view), []);
 
@@ -430,6 +525,12 @@ export default function App() {
       <DepositNotification
         notification={activeNotification}
         onDismiss={handleDismissNotification}
+      />
+
+      {/* Global Female Voice Announcement Banner (Retención & Conversión) */}
+      <VoiceAnnouncementBanner
+        announcement={activeVoiceAnnouncement}
+        onDismiss={handleDismissVoiceAnnouncement}
       />
 
       {/* Top Header */}
@@ -564,6 +665,24 @@ export default function App() {
               <span className="hidden sm:inline">Enlace TV</span>
             </button>
 
+            {/* Keep TV Awake Toggle (Anti-Screensaver) */}
+            <button
+              onClick={() => setKeepScreenAwake((prev) => !prev)}
+              className={`p-2 rounded-xl border transition-colors cursor-pointer ${
+                keepScreenAwake
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800'
+              }`}
+              title={
+                keepScreenAwake
+                  ? 'Pantalla siempre activa (evita protector de pantalla en Smart TV)'
+                  : 'Activar modo pantalla siempre encendida para Smart TV'
+              }
+              aria-label="Mantener pantalla encendida"
+            >
+              <Sun className="w-4 h-4" />
+            </button>
+
             {/* TV Fullscreen Button */}
             <button
               onClick={toggleFullscreen}
@@ -595,7 +714,7 @@ export default function App() {
       <main className={`flex-1 flex flex-col w-full ${currentView === 'leaderboard' ? 'px-2 sm:px-3 py-2' : 'max-w-6xl mx-auto px-4 sm:px-6 py-3'}`}>
         {currentView === 'leaderboard' ? (
           /* Clean Full-Width & Full-Height Leaderboard Page for Smart TV */
-          <div className="flex-1 flex flex-col w-full">
+          <div className={`flex-1 flex flex-col w-full ${keepScreenAwake && pixelShift ? 'translate-x-[1px]' : 'translate-x-0'}`}>
             <SimpleLeaderboardTable
               agents={sortedAgents}
               area={currentArea}
@@ -617,6 +736,9 @@ export default function App() {
               onResetDaily={() => setConfirmResetType('daily')}
               onResetTotal={() => setConfirmResetType('total')}
               onSimulateDeposit={handleSimulateDeposit}
+              onTriggerMotivationVoice={handleTriggerMotivationVoice}
+              isSendingVoice={isSendingVoice}
+              voiceStatus={voiceStatus}
               onBackToBoard={() => setCurrentView('leaderboard')}
             />
           </Suspense>

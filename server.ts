@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +20,110 @@ const PORT = parseInt(getCliArg('--port') || process.env.PORT || '3000', 10);
 const HOST = getCliArg('--host') || process.env.HOST || '0.0.0.0';
 const DATA_DIR = path.resolve(__dirname, 'data');
 const DATA_FILE = path.resolve(DATA_DIR, 'leaderboard-data.json');
+const MOTIVATION_VOICE_FILE = path.resolve(DATA_DIR, 'voice-a-meter-pasta-v1.wav');
+
+let cachedMotivationWav: Buffer | null = null;
+let motivationWavInFlight: Promise<Buffer> | null = null;
+
+function createGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+async function getOrGenerateMotivationWav(): Promise<Buffer> {
+  if (cachedMotivationWav) {
+    return cachedMotivationWav;
+  }
+
+  try {
+    if (fs.existsSync(MOTIVATION_VOICE_FILE)) {
+      const diskBuf = fs.readFileSync(MOTIVATION_VOICE_FILE);
+      if (diskBuf.length > 44) {
+        cachedMotivationWav = diskBuf;
+        return diskBuf;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read cached voice file from disk:', err);
+  }
+
+  if (motivationWavInFlight) {
+    return motivationWavInFlight;
+  }
+
+  const ai = createGeminiClient();
+  if (!ai) {
+    throw Object.assign(new Error('GEMINI_API_KEY no está configurada en el servidor.'), {
+      statusCode: 503,
+    });
+  }
+
+  motivationWavInFlight = (async () => {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: '¡A meter pasta, chicos!',
+              speechMetadata: {
+                style:
+                  'Energetic, enthusiastic young Spanish woman motivating a sales team with warmth, excitement, and clear Spanish pronunciation',
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Kore' },
+          },
+        },
+      },
+    });
+
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      throw Object.assign(new Error('Gemini TTS no devolvió datos de audio.'), {
+        statusCode: 502,
+      });
+    }
+
+    const wavBuffer = Buffer.from(base64Audio, 'base64');
+    cachedMotivationWav = wavBuffer;
+
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(MOTIVATION_VOICE_FILE, wavBuffer);
+    } catch (err) {
+      console.warn('Could not cache voice file to disk:', err);
+    }
+
+    return wavBuffer;
+  })();
+
+  try {
+    return await motivationWavInFlight;
+  } finally {
+    motivationWavInFlight = null;
+  }
+}
 
 export interface Agent {
   id: string;
@@ -212,6 +317,29 @@ async function startServer() {
   // Get full synchronized state
   app.get('/api/state', (_req: Request, res: Response) => {
     res.json(state);
+  });
+
+  // Female motivational voice audio ("¡A meter pasta, chicos!") generated via Gemini TTS and cached
+  app.get('/api/voice/motivation', async (_req: Request, res: Response) => {
+    try {
+      const wavBuffer = await getOrGenerateMotivationWav();
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(wavBuffer.length));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.status(200).send(wavBuffer);
+    } catch (err: unknown) {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'statusCode' in err &&
+        typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      const message =
+        err instanceof Error ? err.message : 'Error al generar el audio de voz femenina.';
+      console.error('Error in /api/voice/motivation:', err);
+      res.status(status).json({ error: message });
+    }
   });
 
   // Register a deposit or negative balance adjustment from any device
